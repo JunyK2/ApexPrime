@@ -46,4 +46,4 @@ def test_single_beep_buttons_are_disabled_during_continuous_mode():
 
 def test_service_worker_cache_was_bumped_for_this_release():
     worker = (ROOT / "frontend" / "sw.js").read_text(encoding="utf-8")
-    assert "apexprime-pwa-v8" in worker
+    assert "apexprime-pwa-v9" in worker
