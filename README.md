@@ -73,3 +73,14 @@ node --check frontend/sw.js
 ## Limitações
 
 Resultados virtuais não predizem rentabilidade real. Taxas, funding, slippage, preenchimento intrabar e proteção fee-aware são aproximações. O PnL de mercado usa o mark price mais recente. A autonomia do Redmi é estimativa linear e não garantia. TradingView é widget externo e depende de conexão. O áudio usa a rota de mídia Android e o PWA só confirma que o worker marcou o comando como concluído, não que o som foi fisicamente ouvido. Execução real não está implementada e permanece bloqueada.
+
+
+## Atualização Replay / Tema / Gemini Retry
+
+Esta release adiciona replay candle a candle (1m), preferência de tema automático/claro/escuro, opção de desativar o fallback OpenRouter e exportações históricas aprofundadas. Antes de atualizar, execute a migration `012_candle_replay_theme_gemini_retry.sql`. Consulte `docs/ATUALIZACAO-REPLAY-TEMA-GEMINI.md`.
+
+## Atualização Replay de Mercado / Tema / Gemini Retry
+
+Para a versão com replay candle a candle, aparência automática/clara/escura, fallback OpenRouter configurável e exportação histórica ampliada, siga `docs/ATUALIZACAO-REPLAY-TEMA-GEMINI.md`. Quem já executou as migrations 001–011 deve executar somente `012_candle_replay_theme_gemini_retry.sql`.
+
+O replay usa candles públicos de 1 minuto e indica entrada, TP1 e saída na linha do tempo. O pacote de exportação aprofundada solicita 1.000 candles diários, 2.000 de 4h, 5.000 de 1h, 10.000 de 15m e 20.000 de 5m. Como a Binance limita cada página de klines a 1.500 registros, o coletor pagina as consultas automaticamente.
