@@ -127,7 +127,8 @@ def is_gemini_high_demand_error(error: Exception | str) -> bool:
     return any(token in text for token in (
         "http 503", "unavailable", "high demand", "spikes in demand",
         "temporarily unavailable", "resource_exhausted", "http 429",
-        "too many requests", "rate limit exceeded",
+        "too many requests", "rate limit exceeded", "read timed out", "connect timeout",
+        "connection reset", "http 502", "http 504", "bad gateway", "gateway timeout",
     ))
 
 
@@ -307,6 +308,31 @@ class GroqAnalysisClient(OpenAICompatibleAnalysisClient):
     def __init__(self, api_key: str, model: str = "openai/gpt-oss-120b",
                  base_url: str = "https://api.groq.com/openai/v1"):
         super().__init__(api_key, model, base_url, "GROQ")
+
+    def summarize_gemini_failure(self, error: str, attempts: int = 15) -> str:
+        """Create a tiny operational alert; never send market charts or candles."""
+        compact_error = str(error or "erro não informado").replace("\n", " ")[:420]
+        prompt = (
+            f"Gemini falhou após {int(attempts)} tentativas. Erro resumido: {compact_error}. "
+            "Responda em português com EXATAMENTE duas linhas curtas: linha 1 causa/erro; "
+            "linha 2 consequência e próximo passo. Não dê conselhos de trading."
+        )
+        response = self.session.post(
+            self.base + "/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            json={"model": self.model, "messages": [
+                {"role": "system", "content": "Resuma alertas técnicos em exatamente duas linhas curtas."},
+                {"role": "user", "content": prompt},
+            ], "temperature": 0.1, "max_tokens": 90}, timeout=25,
+        )
+        if not response.ok:
+            raise RuntimeError(f"GROQ HTTP {response.status_code}: {response.text[:350]}")
+        payload = response.json()
+        text = str(payload.get("choices", [{}])[0].get("message", {}).get("content", "")).strip()
+        if not text:
+            raise RuntimeError("Groq retornou resumo vazio")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        return "\n".join(lines[:2])[:380]
 
     def review_trade(self, payload: dict[str, Any]) -> dict[str, Any]:
         # Compact, text-only trade report. Never send candle charts, market snapshots,

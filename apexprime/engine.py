@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,11 @@ from .strategy import detect_latest_trigger, indicators
 from .utils import clean_error, iso_utc, utc_now, extract_json_object, safe_timezone_name
 
 log = logging.getLogger("apexprime.engine")
+
+
+def gemini_retry_policy(openrouter_fallback_enabled: bool) -> tuple[int, int]:
+    """Return (attempts, delay_seconds) for transient Gemini overload failures."""
+    return (5, 120) if openrouter_fallback_enabled else (15, 120)
 
 
 class ApexEngine:
@@ -160,6 +165,7 @@ class ApexEngine:
     def _analyze(self, *, run: dict[str, Any], settings: dict[str, Any], prompts: dict[str, Any],
                  datasets: dict[str, list[Candle]], symbol: str,
                  mark: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+        self._gemini_retry_alert_sent = False
         requested_mode = str(settings.get("analysis_mode", "chart_img")).lower()
         if requested_mode not in {"chart_img", "text"}:
             raise RuntimeError(f"Modo de análise desconhecido: {requested_mode}")
@@ -204,6 +210,7 @@ class ApexEngine:
 
         provider_strategy = str(settings.get("ai_provider_strategy", "auto")).lower()
         fixed_provider = str(settings.get("fixed_ai_provider", "gemini")).lower()
+        openrouter_fallback_enabled = bool(settings.get("openrouter_fallback_enabled", True))
         if provider_strategy == "fixed" and fixed_provider not in {"gemini", "openrouter"}:
             raise RuntimeError("O provedor fixo deve ser Gemini ou OpenRouter. Groq é reservado para saúde e relatórios.")
         actual_mode = requested_mode
@@ -276,7 +283,7 @@ class ApexEngine:
                 client = GeminiClient(self.config.gemini_api_key, model, self.config.gemini_api_base)
                 attempts.append(("GEMINI", model, client, images, None if images else text_data,
                                  actual_mode, prompt_for(actual_mode)))
-            if self.config.openrouter_api_key:
+            if self.config.openrouter_api_key and openrouter_fallback_enabled:
                 model = str(settings.get("openrouter_model", "openrouter/free"))
                 # openrouter/free automatically routes to an available free model. First ask
                 # for vision when images exist; if the chosen free endpoint cannot accept vision,
@@ -293,20 +300,29 @@ class ApexEngine:
 
         errors: list[str] = []
         for provider, model, client, attempt_images, attempt_text, attempt_mode, attempt_prompt in attempts:
+            gemini_retry_exhausted = False
+            final_provider_error: Exception | None = None
             try:
                 result = None
-                retry_count = 5 if provider == "GEMINI" else 1
+                # With OpenRouter fallback enabled, keep the shorter retry window before
+                # switching providers. With it disabled, retry Gemini up to 15 times at 2m.
+                retry_count, retry_interval = gemini_retry_policy(openrouter_fallback_enabled) if provider == "GEMINI" else (1, 0)
                 for retry_index in range(retry_count):
                     try:
                         result = client.analyze(attempt_prompt, text_data=attempt_text, images=attempt_images)
                         break
                     except Exception as provider_exc:
-                        if provider == "GEMINI" and is_gemini_high_demand_error(provider_exc) and retry_index < retry_count - 1:
+                        final_provider_error = provider_exc
+                        retryable = provider == "GEMINI" and is_gemini_high_demand_error(provider_exc)
+                        if retryable and retry_index < retry_count - 1:
                             self.db.log("WARN", "ai_retry",
-                                f"Gemini sobrecarregado; nova tentativa {retry_index + 2}/{retry_count} em 120 segundos",
-                                run_id=run["id"], details={"model": model, "attempt": retry_index + 1})
-                            time.sleep(120)
+                                f"Gemini sobrecarregado; nova tentativa {retry_index + 2}/{retry_count} em {retry_interval} segundos",
+                                run_id=run["id"], details={"model": model, "attempt": retry_index + 1,
+                                                             "fallback_enabled": openrouter_fallback_enabled})
+                            time.sleep(retry_interval)
                             continue
+                        if retryable and retry_index == retry_count - 1:
+                            gemini_retry_exhausted = True
                         raise
                 if result is None:
                     raise RuntimeError(f"{provider} não retornou resultado após as tentativas")
@@ -341,6 +357,8 @@ class ApexEngine:
                                       self.config.openrouter_api_key, self.config.groq_api_key,
                                       self.config.chart_img_api_key)
                 errors.append(f"{provider}/{model}: {message}")
+                if provider == "GEMINI" and gemini_retry_exhausted and not openrouter_fallback_enabled:
+                    self._notify_gemini_retry_exhausted(model, message, retry_count, run_id=run["id"])
                 try:
                     self._record_ai_attempt(run_id=run["id"], provider=provider, model=model,
                         mode=attempt_mode, success=False, error=message,
@@ -623,8 +641,31 @@ class ApexEngine:
                 "error_code": "ANALYSIS_FAILED", "error_message": message,
             })
             self.db.log("ERROR", "analysis", message, run_id=run["id"])
-            self.telegram.send("🚨 APEXPRIME — ERRO NA ANÁLISE\n" + message[:1200])
+            if not getattr(self, "_gemini_retry_alert_sent", False):
+                self.telegram.send("🚨 APEXPRIME — ERRO NA ANÁLISE\n" + message[:1200])
             raise
+
+    def _notify_gemini_retry_exhausted(self, model: str, error: str, attempts: int,
+                                       run_id: str | None = None) -> None:
+        """Alert once after Gemini's configured retries; Groq receives only a short error."""
+        summary = "\n".join([
+            f"Gemini/{model} falhou nas {attempts} tentativas; erro: {str(error)[:180]}",
+            "OpenRouter está desativado; nenhuma análise foi executada por outro provedor.",
+        ])
+        if self.config.groq_api_key:
+            try:
+                groq = GroqAnalysisClient(self.config.groq_api_key,
+                    self.db.settings().get("groq_model", "openai/gpt-oss-120b"), self.config.groq_api_base)
+                summary = groq.summarize_gemini_failure(error, attempts=attempts)
+            except Exception as groq_exc:
+                self.db.log("WARN", "gemini_retry", "Groq não conseguiu resumir a falha do Gemini",
+                             run_id=run_id, details={"error_type": type(groq_exc).__name__})
+        self.telegram.send(
+            f"🚨 APEXPRIME — GEMINI NÃO RESPONDEU\n{summary}\nTentativas: {attempts} · intervalo: 2 minutos."
+        )
+        self.db.log("ERROR", "gemini_retry", "Gemini falhou após todas as tentativas; OpenRouter desativado",
+                    run_id=run_id, details={"model": model, "attempts": attempts, "error": str(error)[:500]})
+        self._gemini_retry_alert_sent = True
 
     def process_queue(self, max_requests: int = 10) -> int:
         requests = self.db.select("run_requests", {"status": "eq.pending"},
@@ -705,6 +746,14 @@ class ApexEngine:
                     self.db.update("run_requests", {"id": f"eq.{item['id']}"}, {
                         "status": "completed", "result": result, "finished_at": iso_utc(),
                     })
+                elif request_type == "build_trade_replay":
+                    trade_id = str((item.get("payload") or {}).get("trade_id", ""))
+                    if not trade_id:
+                        raise ValueError("Comando build_trade_replay sem payload.trade_id")
+                    result = self.build_trade_replay(trade_id)
+                    self.db.update("run_requests", {"id": f"eq.{item['id']}"}, {
+                        "status": "completed", "result": result, "finished_at": iso_utc(),
+                    })
                 elif request_type == "run_tests":
                     result = self.run_service_tests()
                     self.db.update("run_requests", {"id": f"eq.{item['id']}"}, {
@@ -767,6 +816,36 @@ class ApexEngine:
             } for c in candles],
             "updated_at": iso_utc(),
         }, on_conflict="symbol")
+
+    def build_trade_replay(self, trade_id: str) -> dict[str, Any]:
+        """Backfill minute candles for a historical trade so the PWA can animate price action."""
+        rows = self.db.select("trades", {"id": f"eq.{trade_id}"}, limit=1)
+        if not rows:
+            raise ValueError("Operação não encontrada para construir replay")
+        trade = rows[0]
+        opened = datetime.fromisoformat(str(trade["opened_at"]).replace("Z", "+00:00"))
+        closed_raw = trade.get("closed_at")
+        end = datetime.fromisoformat(str(closed_raw).replace("Z", "+00:00")) if closed_raw else utc_now()
+        opened_utc = opened.astimezone(timezone.utc)
+        replay_start = opened_utc.replace(second=0, microsecond=0)
+        # Include the complete 1m candle containing the close event. The PWA clips
+        # display to the trade interval; this final OHLC bar is the closest public
+        # market approximation available when the exit occurred mid-minute.
+        replay_end = end + timedelta(minutes=1) if closed_raw else end
+        candles = self.market.klines_between(trade["symbol"], "1m", replay_start, replay_end, max_candles=50000)
+        saved = 0
+        for offset in range(0, len(candles), 500):
+            batch = candles[offset:offset + 500]
+            payload = [{
+                "trade_id": trade_id, "open_time": c.open_time.isoformat(),
+                "close_time": c.close_time.isoformat(), "open": c.open,
+                "high": c.high, "low": c.low, "close": c.close, "volume": c.volume,
+            } for c in batch]
+            self.db.upsert("trade_replay_candles", payload, on_conflict="trade_id,open_time")
+            saved += len(payload)
+        return {"trade_id": trade_id, "candles_saved": saved,
+                "truncated": len(candles) >= 50000,
+                "message": "Replay reconstruído com candles de 1 minuto."}
 
     def _fetch_datasets_range(self, symbol: str, start: datetime, end: datetime) -> dict[str, list[Candle]]:
         result: dict[str, list[Candle]] = {}
@@ -980,13 +1059,28 @@ class ApexEngine:
             reference = reference.astimezone(timezone.utc)
         else:
             reference = utc_now()
-        datasets = {
-            label: self.market.historical_closed_klines(symbol, interval, reference, limit=200)
-            for label, interval in TIMEFRAMES
-        }
+        depth = str(payload.get("depth", "standard")).lower()
+        extended_counts = {"1D": 1000, "4H": 2000, "1H": 5000, "15M": 10000, "5M": 20000}
+        if depth == "extended":
+            datasets = {
+                label: self.market.historical_closed_klines_count(symbol, interval, reference,
+                                                                  count=extended_counts[label])
+                for label, interval in TIMEFRAMES
+            }
+            rows_per_tf = max(extended_counts.values())
+        else:
+            datasets = {
+                label: self.market.historical_closed_klines(symbol, interval, reference, limit=200)
+                for label, interval in TIMEFRAMES
+            }
+            rows_per_tf = 200
         output = candles_to_text(datasets, symbol=symbol,
                                 timezone_name=safe_timezone_name(settings.get("timezone")),
-                                rows_per_tf=200, reference_time=reference)
+                                rows_per_tf=rows_per_tf, reference_time=reference)
+        output = (
+            f"APEXPRIME EXPORT DEPTH={depth.upper()} · CONTAGEM SOLICITADA={extended_counts if depth == 'extended' else '200 por timeframe'}\n"
+            + output
+        )
         try:
             context = self.market.advanced_market_context(symbol, datasets.get("1H", []),
                                                           reference_time=reference)

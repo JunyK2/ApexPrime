@@ -653,6 +653,19 @@ class PaperExecutor:
             return entry, metadata
         return protected, metadata
 
+    def _store_replay_candle(self, trade_id: str, candle: Candle) -> None:
+        """Persist one closed 1m OHLCV candle for visual trade replay."""
+        if not hasattr(self.db, "upsert"):
+            return
+        row = {
+            "trade_id": trade_id,
+            "open_time": candle.open_time.isoformat(),
+            "close_time": candle.close_time.isoformat(),
+            "open": candle.open, "high": candle.high, "low": candle.low,
+            "close": candle.close, "volume": candle.volume,
+        }
+        self.db.upsert("trade_replay_candles", row, on_conflict="trade_id,open_time")
+
     def monitor_open_trades(self, settings: dict[str, Any]) -> None:
         trades = self.db.select("trades", {"status": "eq.OPEN"}, order="opened_at.asc")
         for original in trades:
@@ -668,10 +681,15 @@ class PaperExecutor:
                 # make event replay idempotent.
                 candles = self.market.one_minute_since(trade["symbol"], cursor - timedelta(minutes=2))
                 opened_at = datetime.fromisoformat(str(trade["opened_at"]).replace("Z", "+00:00"))
-                processed_candles = [c for c in candles if c.open_time >= opened_at]
+                # Include the 1m candle that overlaps the entry instant, even when it opened
+                # a few seconds before the trade was filled.
+                processed_candles = [c for c in candles if c.close_time >= opened_at]
                 for candle in processed_candles:
-                    if candle.open_time < opened_at:
+                    if candle.close_time < opened_at:
                         continue
+                    # Store only candles up to the actual exit candle. If a backlog contains
+                    # later minutes, the loop breaks on close and must not pollute the replay.
+                    self._store_replay_candle(trade["id"], candle)
                     trade = self.db.select("trades", {"id": f"eq.{trade['id']}"}, limit=1)[0]
                     if trade["status"] != "OPEN":
                         break

@@ -167,7 +167,7 @@ def run() -> int:
             if _next_due(last_scan, config.market_scan_interval_seconds, now):
                 def scan_worker() -> None:
                     try:
-                        # Gemini may retry high-demand responses for several minutes.
+                        # Gemini may retry high-demand/temporary failures for several minutes (up to 15 attempts when OpenRouter fallback is disabled).
                         # Use an independent engine in a daemon thread so the main loop
                         # continues trade maintenance, queue, telemetry and device signals.
                         scan_engine = ApexEngine(config)

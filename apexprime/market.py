@@ -110,6 +110,74 @@ class BinanceFutures:
         ref = reference_time.astimezone(timezone.utc)
         return [c for c in rows if c.close_time <= ref]
 
+    def historical_closed_klines_count(self, symbol: str, interval: str,
+                                       reference_time: datetime, count: int) -> list[Candle]:
+        """Fetch an exact-size historical window using Binance's 1,500-row page cap.
+
+        Pages are requested backwards from the reference time, then de-duplicated and
+        returned oldest-first. Only candles fully closed at the reference timestamp are kept.
+        """
+        target = max(1, min(int(count), 25000))
+        ref = reference_time if reference_time.tzinfo else reference_time.replace(tzinfo=timezone.utc)
+        ref = ref.astimezone(timezone.utc)
+        cursor_end = ref
+        collected: dict[datetime, Candle] = {}
+        pages = 0
+        max_pages = (target + 1499) // 1500 + 2
+        while len(collected) < target and pages < max_pages:
+            remaining = target - len(collected)
+            page_limit = min(1500, remaining)
+            rows = self.klines(symbol, interval, limit=page_limit, end_time=cursor_end)
+            pages += 1
+            if not rows:
+                break
+            closed = [c for c in rows if c.close_time <= ref]
+            for candle in closed:
+                collected[candle.open_time] = candle
+            earliest = min((c.open_time for c in rows), default=None)
+            if earliest is None or len(rows) < page_limit:
+                break
+            next_end = datetime.fromtimestamp(earliest.timestamp() - 0.001, tz=timezone.utc)
+            if next_end >= cursor_end:
+                break
+            cursor_end = next_end
+            time.sleep(0.12)
+        return sorted(collected.values(), key=lambda c: c.open_time)[-target:]
+
+    def klines_between(self, symbol: str, interval: str, start_time: datetime,
+                       end_time: datetime, *, max_candles: int = 50000) -> list[Candle]:
+        """Fetch a closed candle range with forward pagination (max 1,500 per request)."""
+        start = start_time if start_time.tzinfo else start_time.replace(tzinfo=timezone.utc)
+        end = end_time if end_time.tzinfo else end_time.replace(tzinfo=timezone.utc)
+        start = start.astimezone(timezone.utc)
+        end = end.astimezone(timezone.utc)
+        if end <= start:
+            return []
+        output: dict[datetime, Candle] = {}
+        cursor = start
+        max_total = max(1, min(int(max_candles), 100000))
+        max_pages = (max_total + 1499) // 1500 + 1
+        for _ in range(max_pages):
+            remaining = max_total - len(output)
+            if remaining <= 0:
+                break
+            limit = min(1500, remaining)
+            rows = self.klines(symbol, interval, limit=limit, start_time=cursor, end_time=end)
+            if not rows:
+                break
+            for candle in rows:
+                if candle.open_time >= start and candle.close_time <= end:
+                    output[candle.open_time] = candle
+            last = rows[-1]
+            next_ms = int(last.close_time.timestamp() * 1000) + 1
+            if len(rows) < limit or next_ms <= int(cursor.timestamp() * 1000):
+                break
+            cursor = datetime.fromtimestamp(next_ms / 1000, tz=timezone.utc)
+            if cursor >= end:
+                break
+            time.sleep(0.12)
+        return sorted(output.values(), key=lambda c: c.open_time)
+
     def funding_history(self, symbol: str, start_time: datetime, end_time: datetime,
                         limit: int = 1000) -> list[dict[str, Any]]:
         return self._get("/fapi/v1/fundingRate", {
