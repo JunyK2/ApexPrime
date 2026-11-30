@@ -9,9 +9,12 @@ let signalRefreshTimer = null;
 let refreshInFlight = false;
 let lowBatteryNotificationArmed = true;
 let cached = { account: null, trades: [], pending: [], runs: [], logs: [], checks: [], commands: [], settings: null, prompts: null, devices: [], heartbeats: [], ledger: [], aiRequests: [], exports: [], opportunities: [], marketSnapshot: null, groqReports: [], geminiToday: 0, geminiTotal: 0, mark: null };
-let replayTimer = null;
+let replayTimer = null; // kept for backward compatibility with older UI handlers
 let replayIndex = 0;
 let replayEvents = [];
+let replayRafId = null;
+let replayState = null;
+let systemThemeMedia = null;
 let toastTimer = null;
 let tradingViewInterval = '60';
 let signalStatusCache = new Map();
@@ -35,6 +38,34 @@ const relative = (value) => {
   if (sec < 3600) return `há ${Math.floor(sec / 60)} min`;
   return `há ${Math.floor(sec / 3600)} h ${Math.floor((sec % 3600) / 60)} min`;
 };
+function effectiveTheme(mode = 'system') {
+  if (mode === 'light' || mode === 'dark') return mode;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+function applyTheme(mode = 'system', { rerenderChart = true } = {}) {
+  const selected = ['system', 'light', 'dark'].includes(mode) ? mode : 'system';
+  const actual = effectiveTheme(selected);
+  const changed = document.documentElement.dataset.theme !== actual || document.documentElement.dataset.themeMode !== selected;
+  document.documentElement.dataset.theme = actual;
+  document.documentElement.dataset.themeMode = selected;
+  document.documentElement.style.colorScheme = actual;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = actual === 'dark' ? '#000000' : '#f4f5f7';
+  if (changed && rerenderChart && typeof renderTradingView === 'function' && $('tradingview-widget')) {
+    renderTradingView(tradingViewInterval);
+  }
+  if (changed && replayState && $('replay-candle-canvas')) drawReplayChart(replayState);
+}
+function initSystemThemeListener() {
+  if (!window.matchMedia) return;
+  systemThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+  const handler = () => {
+    if ((document.documentElement.dataset.themeMode || 'system') === 'system') applyTheme('system');
+  };
+  if (systemThemeMedia.addEventListener) systemThemeMedia.addEventListener('change', handler);
+  else if (systemThemeMedia.addListener) systemThemeMedia.addListener(handler);
+}
+
 const duration = (sec) => {
   sec = Math.max(0, Math.floor(sec || 0));
   if (sec < 60) return `${sec}s`;
@@ -191,7 +222,7 @@ function tradeCard(trade, mark, isHistory = false) {
   const tp1Distance = mark ? `${Math.abs((Number(trade.tp1_price) - Number(mark)) / Number(mark) * 100).toFixed(2)}%` : '—';
   const tp2Distance = mark ? `${Math.abs((Number(trade.tp2_price) - Number(mark)) / Number(mark) * 100).toFixed(2)}%` : '—';
   const action = isHistory
-    ? `<div class="action-group"><button class="ghost small" data-trade-details="${escapeHtml(trade.id)}">Detalhes</button><button class="ghost small" data-replay-trade="${escapeHtml(trade.id)}">Replay · 3s/evento</button></div>`
+    ? `<div class="action-group"><button class="ghost small" data-trade-details="${escapeHtml(trade.id)}">Detalhes</button><button class="ghost small" data-replay-trade="${escapeHtml(trade.id)}">Replay · Mercado</button></div>`
     : `<div class="action-group"><button class="ghost small" data-trade-details="${escapeHtml(trade.id)}">Detalhes</button><button class="danger-button small" data-close-trade="${escapeHtml(trade.id)}">Sair desta operação</button></div>`;
   const provider = String(trade.analysis_provider || 'GEMINI').toUpperCase();
   const source = trade.analysis_source === 'manual_external' ? 'análise manual externa' : (trade.analysis_source || 'automática');
@@ -261,6 +292,9 @@ function renderLogs() {
 }
 function fillSettings(settings, prompts) {
   if (!settings) return;
+  $('setting-theme').value = settings.theme_mode || 'system';
+  applyTheme(settings.theme_mode || 'system');
+  $('setting-openrouter-fallback').checked = settings.openrouter_fallback_enabled !== false;
   $('setting-analysis-mode').value = settings.analysis_mode || 'chart_img';
   $('setting-symbol').value = settings.binance_symbol || 'BTCUSDT';
   $('setting-risk').value = settings.risk_per_trade_pct ?? 2;
@@ -599,27 +633,273 @@ async function showRunDetails(runId) {
   const providerInfo = `${run.analysis_provider || '—'} · ${run.analysis_model || run.ai_model || 'modelo —'} · gráfico ${run.chart_source_type || run.analysis_mode || '—'} · origem ${run.analysis_source || run.source || '—'}`;
   openModal(`Análise · ${run.signal || run.trigger_direction || 'Sem sinal'}`, `<p>${escapeHtml(apex.analysis_summary || run.error_message || 'Sem resumo.')}</p><p class="subtle">${escapeHtml(providerInfo)}</p>${imagesHtml}<h3>APEX_TABLE</h3><pre class="json-view">${pre}</pre><details><summary>Resposta bruta da análise</summary><pre class="json-view">${escapeHtml(run.ai_raw_response || 'Sem resposta')}</pre></details><details><summary>Snapshot de mercado</summary><pre class="json-view">${escapeHtml(JSON.stringify(run.market_snapshot || {}, null, 2))}</pre></details>`);
 }
-async function startReplay(tradeId) {
+function stopReplayAnimation() {
+  if (replayRafId != null) cancelAnimationFrame(replayRafId);
+  replayRafId = null;
   if (replayTimer) clearInterval(replayTimer);
-  const { data, error } = await supabase.from('trade_events').select('*').eq('trade_id', tradeId).order('created_at', { ascending: true });
-  if (error) throw error;
-  replayEvents = data || [];
-  replayIndex = 0;
-  const trade = cached.trades.find((t) => t.id === tradeId);
-  $('replay-panel').innerHTML = `<div class="replay-head"><div><strong>${escapeHtml(trade?.direction || '')} ${escapeHtml(trade?.symbol || 'BTCUSDT')}</strong><small>${replayEvents.length} eventos · avanço automático a cada 3 segundos</small></div><button id="stop-replay" class="ghost small">Parar replay</button></div><div class="replay-progress"><i id="replay-progress-bar"></i></div><div id="replay-stage" class="replay-stage">Preparando reprodução…</div>`;
-  activateTab('history');
-  if (!replayEvents.length) { $('replay-stage').textContent = 'Esta operação não possui eventos para reproduzir.'; return; }
-  const renderStep = () => {
-    const event = replayEvents[replayIndex];
-    $('replay-stage').innerHTML = `<div class="eyebrow">EVENTO ${replayIndex + 1} / ${replayEvents.length}</div><h3>${escapeHtml(event.event_type)}</h3><p>${fmtDate(event.created_at, true)}</p><div class="detail-grid"><div><small>Preço</small><b>${event.price == null ? '—' : money(event.price)}</b></div><div><small>Quantidade</small><b>${event.quantity == null ? '—' : Number(event.quantity).toFixed(8)}</b></div><div><small>PnL bruto</small><b>${signedMoney(event.realized_pnl_gross)}</b></div><div><small>Taxa / funding</small><b>${money(event.fee, 5)} / ${money(event.funding, 5)}</b></div></div>`;
-    $('replay-progress-bar').style.width = `${((replayIndex + 1) / replayEvents.length) * 100}%`;
-    replayIndex += 1;
-    if (replayIndex >= replayEvents.length) { clearInterval(replayTimer); replayTimer = null; $('replay-stage').insertAdjacentHTML('beforeend', '<p class="replay-finished">Replay concluído.</p>'); }
-  };
-  renderStep();
-  if (replayEvents.length > 1) replayTimer = setInterval(renderStep, 3000);
-  $('stop-replay').addEventListener('click', () => { if (replayTimer) clearInterval(replayTimer); replayTimer = null; $('replay-stage').insertAdjacentHTML('beforeend', '<p>Replay interrompido.</p>'); });
+  replayTimer = null;
+  if (replayState) replayState.playing = false;
 }
+async function fetchReplayCandles(tradeId) {
+  const result = [];
+  const pageSize = 1000;
+  for (let offset = 0; offset < 50000; offset += pageSize) {
+    const { data, error } = await supabase.from('trade_replay_candles')
+      .select('open_time,close_time,open,high,low,close,volume')
+      .eq('trade_id', tradeId).order('open_time', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    result.push(...(data || []));
+    if (!data || data.length < pageSize) break;
+  }
+  return result;
+}
+function replayPnlAt(state, candle, isLast) {
+  const cutoff = isLast ? Number.POSITIVE_INFINITY : new Date(candle.close_time).getTime();
+  const happened = state.events.filter((event) => new Date(event.created_at).getTime() <= cutoff);
+  const gross = happened.reduce((sum, event) => sum + Number(event.realized_pnl_gross || 0), 0);
+  const fees = happened.filter((event) => event.event_type === 'FEE_CHARGED')
+    .reduce((sum, event) => sum + Number(event.fee || 0), 0);
+  const funding = happened.filter((event) => event.event_type === 'FUNDING_CHARGED')
+    .reduce((sum, event) => sum + Number(event.funding || 0), 0);
+  const closeTypes = new Set(['STOP_LOSS', 'TP2_CLOSED', 'MANUAL_EXIT', 'RISK_GUARD_EXIT']);
+  const closedQty = happened.filter((event) => event.event_type === 'TP1_PARTIAL' || closeTypes.has(event.event_type))
+    .reduce((sum, event) => sum + Number(event.quantity || 0), 0);
+  const remaining = Math.max(0, Number(state.trade.initial_quantity || 0) - closedQty);
+  const sign = state.trade.direction === 'LONG' ? 1 : -1;
+  const unrealized = (Number(candle.close) - Number(state.trade.entry_price)) * remaining * sign;
+  if (isLast && state.trade.status === 'CLOSED') return Number(state.trade.realized_pnl_net || 0);
+  return gross - fees - funding + unrealized;
+}
+function drawReplayChart(state) {
+  const canvas = $('replay-candle-canvas');
+  if (!canvas || !state?.candles?.length) return;
+  const rect = canvas.getBoundingClientRect();
+  const width = Math.max(320, Math.floor(rect.width || 700));
+  const height = 350;
+  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  const pixelWidth = Math.floor(width * dpr);
+  const pixelHeight = Math.floor(height * dpr);
+  canvas.style.width = '100%'; canvas.style.height = `${height}px`;
+  // Resizing a canvas clears and reallocates its backing store. Do this only when
+  // its physical dimensions really change, not on every animation frame.
+  if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+  if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const dark = document.documentElement.dataset.theme !== 'light';
+  const palette = dark
+    ? { grid: 'rgba(170,180,195,.12)', text: '#9ca3af', green: '#46d6a0', red: '#ff6478', bg: '#08090c', entry: '#e5e7eb', stop: '#ff6b79', tp1: '#8bbcff', tp2: '#46d6a0', mark: '#f2f2f5' }
+    : { grid: 'rgba(60,70,85,.13)', text: '#667085', green: '#119b72', red: '#d93854', bg: '#f8fafc', entry: '#20242b', stop: '#cf354e', tp1: '#2677c9', tp2: '#14875f', mark: '#20242b' };
+  ctx.fillStyle = palette.bg; ctx.fillRect(0, 0, width, height);
+  const visibleEnd = Math.max(1, Math.min(state.index, state.candles.length));
+  const windowSize = 90;
+  const firstIndex = Math.max(0, visibleEnd - windowSize);
+  // Slice only the visible chart window. A trade can contain tens of thousands
+  // of 1m bars; copying the entire replay prefix on every frame would cause jank.
+  const candles = state.candles.slice(firstIndex, visibleEnd);
+  const trade = state.trade;
+  const replayCutoff = visibleEnd === state.candles.length
+    ? Number.POSITIVE_INFINITY : new Date(candles[candles.length - 1].close_time).getTime();
+  const stopEvents = state.events.filter((event) =>
+    ['STOP_TO_BREAKEVEN', 'STOP_UPDATED', 'STOP_AFTER_TP1'].includes(event.event_type) &&
+    Number.isFinite(Number(event.price)) && new Date(event.created_at).getTime() <= replayCutoff
+  );
+  const replayStop = stopEvents.length
+    ? Number(stopEvents[stopEvents.length - 1].price)
+    : Number(trade.initial_stop_loss);
+  const levels = [
+    { label: 'ENTRADA', value: Number(trade.entry_price), color: palette.entry, dash: [] },
+    { label: 'STOP INICIAL', value: Number(trade.initial_stop_loss), color: palette.stop, dash: [4, 4] },
+    { label: 'STOP ATUAL', value: replayStop, color: palette.stop, dash: [] },
+    { label: 'TP1 · 50%', value: Number(trade.tp1_price), color: palette.tp1, dash: [5, 4] },
+    { label: 'TP2', value: Number(trade.tp2_price), color: palette.tp2, dash: [5, 4] },
+  ].filter((level) => Number.isFinite(level.value) && level.value > 0);
+  const left = 12, right = width - 94, top = 16, bottom = height - 30;
+  const values = candles.flatMap((c) => [Number(c.high), Number(c.low)]).concat(levels.map((l) => l.value));
+  let min = Math.min(...values), max = Math.max(...values);
+  const span = Math.max(max - min, Math.abs(max) * 0.0005, 0.01);
+  min -= span * 0.09; max += span * 0.09;
+  const y = (value) => bottom - ((value - min) / (max - min)) * (bottom - top);
+  for (let n = 0; n <= 5; n++) {
+    const gy = top + ((bottom - top) * n / 5);
+    const price = max - ((max - min) * n / 5);
+    ctx.strokeStyle = palette.grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(left, gy); ctx.lineTo(right, gy); ctx.stroke();
+    ctx.fillStyle = palette.text; ctx.font = '10px Inter, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(price.toLocaleString('en-US', { maximumFractionDigits: 2 }), right + 7, gy + 3);
+  }
+  levels.forEach((level) => {
+    const ly = y(level.value);
+    if (ly < top - 2 || ly > bottom + 2) return;
+    ctx.save(); ctx.strokeStyle = level.color; ctx.lineWidth = level.label === 'STOP ATUAL' ? 2 : 1.2;
+    ctx.setLineDash(level.dash); ctx.beginPath(); ctx.moveTo(left, ly); ctx.lineTo(right, ly); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = level.color; ctx.font = 'bold 8px Inter, sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(`${level.label} ${level.value.toFixed(1)}`, left + 3, Math.max(top + 9, Math.min(bottom - 3, ly - 4)));
+  });
+  const plotW = right - left;
+  const slot = plotW / Math.max(1, candles.length);
+  const bodyW = Math.max(2, Math.min(9, slot * 0.68));
+  candles.forEach((c, i) => {
+    const x = left + slot * (i + 0.5);
+    const open = Number(c.open), close = Number(c.close), high = Number(c.high), low = Number(c.low);
+    const color = close >= open ? palette.green : palette.red;
+    ctx.strokeStyle = color; ctx.lineWidth = Math.max(1, Math.min(1.8, slot * 0.18));
+    ctx.beginPath(); ctx.moveTo(x, y(high)); ctx.lineTo(x, y(low)); ctx.stroke();
+    const topBody = Math.min(y(open), y(close));
+    const bodyH = Math.max(1.4, Math.abs(y(open) - y(close)));
+    ctx.fillStyle = color;
+    ctx.fillRect(x - bodyW / 2, topBody, bodyW, bodyH);
+  });
+  // Event markers appear only when their timestamp has entered the replay window.
+  const visibleStartMs = new Date(candles[0].open_time).getTime();
+  const visibleEndMs = new Date(candles[candles.length - 1].close_time).getTime();
+  const eventColors = { OPENED: palette.entry, TP1_PARTIAL: palette.tp1, STOP_TO_BREAKEVEN: palette.tp2,
+    STOP_AFTER_TP1: palette.tp2, STOP_LOSS: palette.red, TP2_CLOSED: palette.green,
+    MANUAL_EXIT: palette.mark, RISK_GUARD_EXIT: palette.red, FUNDING_CHARGED: palette.text };
+  const milestoneLabels = {
+    OPENED: 'ENTRADA', TP1_PARTIAL: 'TP1 · 50%', STOP_LOSS: 'STOP',
+    TP2_CLOSED: 'TP2 · SAÍDA', MANUAL_EXIT: 'SAÍDA MANUAL', RISK_GUARD_EXIT: 'SAÍDA RISCO',
+  };
+  state.events.forEach((event) => {
+    const eventTime = new Date(event.created_at).getTime();
+    if (eventTime < visibleStartMs || eventTime > visibleEndMs || eventTime > replayCutoff) return;
+    const x = left + ((eventTime - visibleStartMs) / Math.max(1, visibleEndMs - visibleStartMs)) * plotW;
+    const color = eventColors[event.event_type] || palette.text;
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x, bottom - 2, 3, 0, Math.PI * 2); ctx.fill();
+    if (milestoneLabels[event.event_type]) {
+      ctx.save(); ctx.globalAlpha = 0.75; ctx.strokeStyle = color; ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.moveTo(x, top + 18); ctx.lineTo(x, bottom - 8); ctx.stroke();
+      ctx.globalAlpha = 1; ctx.fillStyle = color; ctx.font = 'bold 8px Inter, sans-serif';
+      ctx.textAlign = x > right - 90 ? 'right' : 'left';
+      ctx.fillText(milestoneLabels[event.event_type], x + (x > right - 90 ? -4 : 4), top + 10);
+      ctx.restore();
+    }
+  });
+  const last = candles[candles.length - 1];
+  if (last) {
+    const currentY = y(Number(last.close));
+    ctx.save(); ctx.strokeStyle = palette.mark; ctx.setLineDash([3, 4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(left, currentY); ctx.lineTo(right, currentY); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = palette.mark; ctx.beginPath(); ctx.arc(right, currentY, 3.5, 0, Math.PI * 2); ctx.fill();
+  }
+  const first = candles[0], lastCandle = candles[candles.length - 1];
+  ctx.fillStyle = palette.text; ctx.font = '9px Inter, sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(fmtDate(first.open_time), left, height - 8);
+  ctx.textAlign = 'right'; ctx.fillText(fmtDate(lastCandle.close_time), right, height - 8);
+  ctx.textAlign = 'left';
+  $('replay-candle-counter').textContent = `${visibleEnd.toLocaleString('pt-BR')} / ${state.candles.length.toLocaleString('pt-BR')} candles · 1 minuto`;
+  $('replay-current-time').textContent = fmtDate(lastCandle.close_time, true);
+  $('replay-current-price').textContent = money(lastCandle.close, 2);
+  const pnl = replayPnlAt(state, lastCandle, visibleEnd === state.candles.length);
+  $('replay-current-pnl').textContent = `${pnl >= 0 ? '+' : ''}${money(pnl, 4)} USDT`;
+  $('replay-current-pnl').className = pnl >= 0 ? 'positive' : 'negative';
+  const progress = $('replay-progress-range');
+  if (progress) progress.value = String(visibleEnd);
+  const latestEvent = [...state.events].reverse().find((event) => {
+    const eventTime = new Date(event.created_at).getTime();
+    return visibleEnd === state.candles.length || eventTime <= new Date(lastCandle.close_time).getTime();
+  });
+  $('replay-event-current').textContent = latestEvent
+    ? `${latestEvent.event_type} · ${fmtDate(latestEvent.created_at, true)}${latestEvent.price ? ` · ${money(latestEvent.price)}` : ''}`
+    : 'Movimento de mercado';
+  $('replay-play').textContent = state.playing ? 'Ⅱ Pausar' : (visibleEnd >= state.candles.length ? '↻ Recomeçar' : '▶ Reproduzir');
+  $('replay-progress-fill').style.width = `${(visibleEnd / state.candles.length) * 100}%`;
+}
+function replayAnimationFrame(timestamp) {
+  const state = replayState;
+  if (!state || !state.playing) return;
+  if (!state.lastFrame) state.lastFrame = timestamp;
+  const elapsed = Math.min(0.25, (timestamp - state.lastFrame) / 1000);
+  state.lastFrame = timestamp;
+  state.accumulator += elapsed * state.speed;
+  const steps = Math.floor(state.accumulator);
+  if (steps > 0) {
+    state.accumulator -= steps;
+    state.index = Math.min(state.candles.length, state.index + steps);
+    drawReplayChart(state);
+  }
+  if (state.index >= state.candles.length) {
+    state.playing = false; state.lastFrame = 0;
+    drawReplayChart(state);
+    $('replay-status').textContent = 'Replay concluído · operação encerrada';
+    replayRafId = null;
+    return;
+  }
+  replayRafId = requestAnimationFrame(replayAnimationFrame);
+}
+async function startReplay(tradeId) {
+  stopReplayAnimation();
+  $('replay-panel').innerHTML = '<div class="empty replay-loading"><span class="loader-dot"></span> Carregando candles do período da operação…</div>';
+  const trade = cached.trades.find((item) => item.id === tradeId);
+  if (!trade) throw new Error('Operação não encontrada no histórico carregado. Atualize o painel e tente novamente.');
+  const [{ data: events, error: eventError }] = await Promise.all([
+    supabase.from('trade_events').select('*').eq('trade_id', tradeId).order('created_at', { ascending: true }),
+  ]);
+  if (eventError) throw eventError;
+  let candles = await fetchReplayCandles(tradeId);
+  const opened = new Date(trade.opened_at).getTime();
+  const ended = new Date(trade.closed_at || Date.now()).getTime();
+  const expected = Math.max(1, Math.ceil((ended - opened) / 60000));
+  if (!candles.length || (trade.status === 'CLOSED' && expected > 5 && candles.length < expected * 0.65)) {
+    $('replay-panel').innerHTML = '<div class="empty replay-loading"><span class="loader-dot"></span> Reconstruindo o histórico de candles de 1 minuto no Redmi…</div>';
+    const command = await enqueueCommand('build_trade_replay', { trade_id: tradeId });
+    await waitForCommand(command.id, 300000);
+    candles = await fetchReplayCandles(tradeId);
+  }
+  if (!candles.length) throw new Error('Não foi possível reconstruir candles para este período. Verifique o acesso público da Binance Futures e a migration 012.');
+  candles = candles.filter((candle) => new Date(candle.close_time).getTime() >= opened - 60000 && new Date(candle.close_time).getTime() <= ended + 60000);
+  if (!candles.length) throw new Error('A consulta retornou candles, mas nenhum pertence ao intervalo entre a entrada e a saída.');
+  $('replay-panel').innerHTML = `
+    <div class="replay-toolbar">
+      <div class="replay-heading"><div><div class="eyebrow">RECONSTRUÇÃO DO MERCADO · 1M</div><strong>${escapeHtml(trade.direction)} ${escapeHtml(trade.symbol)}</strong><small>${fmtDate(trade.opened_at, true)} → ${fmtDate(trade.closed_at, true)}</small></div><span class="pill ${trade.result_category === 'LOSS' ? 'bad' : 'good'}">${escapeHtml(resultLabel(trade.result_category))}</span></div>
+      <div class="replay-stats"><div><small>HORÁRIO DO CANDLE</small><strong id="replay-current-time">—</strong></div><div><small>PREÇO ATUAL</small><strong id="replay-current-price">—</strong></div><div><small>PnL ESTIMADO / FINAL</small><strong id="replay-current-pnl">—</strong></div></div>
+      <div class="replay-controls"><button id="replay-play" class="primary small" type="button">▶ Reproduzir</button><button id="replay-step" class="ghost small" type="button">+1 candle</button><button id="replay-reset" class="ghost small" type="button">↺ Reiniciar</button><label class="replay-speed">Velocidade<select id="replay-speed"><option value="1">1 candle/s</option><option value="5">5 candles/s</option><option value="15" selected>15 candles/s</option><option value="30">30 candles/s</option><option value="60">60 candles/s</option><option value="120">120 candles/s</option></select></label><button id="stop-replay" class="ghost small" type="button">Parar</button></div>
+      <input id="replay-progress-range" class="replay-range" type="range" min="1" max="${candles.length}" value="1" aria-label="Posição do replay">
+      <div class="replay-progress"><i id="replay-progress-fill"></i></div>
+      <div class="replay-chart-wrap"><canvas id="replay-candle-canvas" height="350" aria-label="Replay de candles BTCUSDT em um minuto"></canvas></div>
+      <div class="replay-chart-legend"><span><i class="replay-legend-entry"></i>Entrada</span><span><i class="replay-legend-stop"></i>Stop</span><span><i class="replay-legend-tp1"></i>TP1</span><span><i class="replay-legend-tp2"></i>TP2</span><span><i class="replay-legend-mark"></i>Preço</span></div>
+      <div class="replay-footer"><span id="replay-candle-counter">—</span><strong id="replay-event-current">Preparando…</strong></div>
+      <div id="replay-status" class="form-message">Pronto para reproduzir o movimento ocorrido durante a operação.</div>
+    </div>`;
+  replayState = { trade, events: events || [], candles, index: 1, speed: 15, accumulator: 0, lastFrame: 0, playing: false };
+  drawReplayChart(replayState);
+  const play = () => {
+    if (!replayState) return;
+    if (replayState.index >= replayState.candles.length) { replayState.index = 1; replayState.accumulator = 0; }
+    replayState.playing = true; replayState.lastFrame = 0;
+    $('replay-status').textContent = 'Reproduzindo candles em sequência…';
+    drawReplayChart(replayState);
+    replayRafId = requestAnimationFrame(replayAnimationFrame);
+  };
+  $('replay-play').addEventListener('click', () => {
+    if (replayState.playing) { replayState.playing = false; stopReplayAnimation(); $('replay-status').textContent = 'Replay pausado.'; drawReplayChart(replayState); }
+    else play();
+  });
+  $('replay-step').addEventListener('click', () => {
+    if (!replayState) return;
+    stopReplayAnimation(); replayState.index = Math.min(replayState.candles.length, replayState.index + 1);
+    drawReplayChart(replayState); $('replay-status').textContent = 'Avançou um candle.';
+  });
+  $('replay-reset').addEventListener('click', () => {
+    if (!replayState) return;
+    stopReplayAnimation(); replayState.index = 1; replayState.accumulator = 0;
+    drawReplayChart(replayState); $('replay-status').textContent = 'Replay reiniciado.';
+  });
+  $('replay-speed').addEventListener('change', (event) => { if (replayState) replayState.speed = Number(event.target.value) || 15; });
+  $('replay-progress-range').addEventListener('input', (event) => {
+    if (!replayState) return;
+    stopReplayAnimation(); replayState.index = Number(event.target.value) || 1;
+    drawReplayChart(replayState); $('replay-status').textContent = 'Posição do replay alterada manualmente.';
+  });
+  $('stop-replay').addEventListener('click', () => {
+    stopReplayAnimation(); $('replay-status').textContent = 'Replay parado.';
+    notifyToast('Replay do mercado interrompido.', 'success');
+  });
+  activateTab('history');
+}
+
 async function toggleAutomaticAi() {
   const next = cached.settings?.ai_auto_analysis_enabled === false;
   const { error } = await supabase.from('apex_settings').update({ ai_auto_analysis_enabled: next }).eq('id', 1);
@@ -636,6 +916,8 @@ async function saveSettings(event) {
   event.preventDefault();
   const message = $('settings-message'); message.textContent = 'Salvando…'; message.className = 'form-message';
   const payload = {
+    theme_mode: $('setting-theme').value,
+    openrouter_fallback_enabled: $('setting-openrouter-fallback').checked,
     analysis_mode: $('setting-analysis-mode').value,
     binance_symbol: $('setting-symbol').value.trim().toUpperCase(),
     risk_per_trade_pct: Number($('setting-risk').value),
@@ -717,17 +999,18 @@ function renderTradingView(interval = tradingViewInterval) {
   copyright.className = 'tradingview-widget-copyright';
   copyright.innerHTML = '<a href="https://www.tradingview.com/symbols/BTCUSDT.P/" rel="noopener nofollow" target="_blank">BTCUSDT.P</a> <span>by TradingView</span>';
   container.appendChild(copyright);
+  const visualTheme = document.documentElement.dataset.theme || 'dark';
   const script = document.createElement('script');
   script.type = 'text/javascript';
   script.async = true;
   script.src = 'https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js';
   script.textContent = JSON.stringify({
     autosize: true, symbol: 'BINANCE:BTCUSDT.P', interval: tradingViewInterval,
-    timezone: 'America/Sao_Paulo', theme: 'dark', style: '1', locale: 'br',
+    timezone: 'America/Sao_Paulo', theme: visualTheme, style: '1', locale: 'br',
     allow_symbol_change: false, calendar: false, hide_side_toolbar: true,
     hide_top_toolbar: false, hide_legend: false, hide_volume: false,
-    save_image: true, withdateranges: true, backgroundColor: '#000000',
-    gridColor: 'rgba(255,255,255,0.06)', support_host: 'https://www.tradingview.com'
+    save_image: true, withdateranges: true, backgroundColor: visualTheme === 'dark' ? '#000000' : '#f5f6f8',
+    gridColor: visualTheme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(30,40,55,0.08)', support_host: 'https://www.tradingview.com'
   });
   container.appendChild(script);
   host.appendChild(container);
@@ -935,13 +1218,14 @@ async function requestGroqReport() {
   openModal('Relatório operacional Groq', `<p class="subtle">Gerado em ${fmtDate(new Date().toISOString(), true)} · fotografia dos últimos acontecimentos</p><pre class="json-view report-view">${escapeHtml(report)}</pre>`);
   await refreshAll();
 }
-async function generateExport(type) {
+async function generateExport(type, extraPayload = {}) {
   const status = $('export-status'); status.textContent = 'Solicitando ao Redmi…'; status.className = 'form-message';
   try {
     let payload = {};
     if (type === 'export_text' && $('export-reference-at').value) payload.reference_at = new Date($('export-reference-at').value).toISOString();
+    Object.assign(payload, extraPayload);
     const command = await enqueueCommand(type, payload);
-    const completed = await waitForCommand(command.id, type === 'export_chart_images' ? 420000 : 150000);
+    const completed = await waitForCommand(command.id, (type === 'export_chart_images' || extraPayload.depth === 'extended') ? 420000 : 150000);
     const exportId = completed.result?.export_id;
     if (!exportId) throw new Error('O worker concluiu, mas não retornou o identificador do arquivo.');
     const { data, error } = await supabase.from('apex_exports').select('*').eq('id', exportId).single();
@@ -996,6 +1280,8 @@ async function addVirtualDeposit(event) {
 }
 
 async function init() {
+  applyTheme('system', { rerenderChart: false });
+  initSystemThemeListener();
   if (!cfg.SUPABASE_URL || !cfg.SUPABASE_ANON_KEY || cfg.SUPABASE_URL.includes('SEU_PROJETO')) {
     showLogin('Configure frontend/config.js com SUPABASE_URL e SUPABASE_ANON_KEY.'); return;
   }
@@ -1038,6 +1324,7 @@ async function init() {
   });
   $('close-all').addEventListener('click', () => commandWithConfirm('close_open_trade', {}, 'Fechar todas as operações virtuais abertas e cancelar entradas pendentes?', 'Comando de fechamento enviado ao Redmi.'));
   $('settings-form').addEventListener('submit', saveSettings);
+  $('setting-theme').addEventListener('change', (event) => applyTheme(event.target.value));
   $('toggle-ai-auto').addEventListener('click', () => toggleAutomaticAi().catch((e) => notifyToast(e.message, 'error')));
   document.querySelectorAll('[data-tv-interval]').forEach((b) => b.addEventListener('click', () => renderTradingView(b.dataset.tvInterval)));
   $('signal-unlock').addEventListener('click', () => unlockSignal().catch((e) => setSignalStatus(e.message, 'error')));
@@ -1054,6 +1341,7 @@ async function init() {
   $('copy-text-prompt').addEventListener('click', () => copyEffectivePrompt('text').catch((e) => notifyToast(e.message, 'error')));
   $('groq-report-now').addEventListener('click', () => requestGroqReport().catch((e) => notifyToast(e.message, 'error')));
   $('download-text-chart').addEventListener('click', () => generateExport('export_text'));
+  $('download-text-chart-extended').addEventListener('click', () => generateExport('export_text', { depth: 'extended' }));
   $('download-chart-images').addEventListener('click', () => generateExport('export_chart_images'));
   $('winrate-filter').addEventListener('change', () => renderDashboardMetrics(cached.mark));
   $('prompts-form').addEventListener('submit', savePrompts);
@@ -1077,6 +1365,7 @@ async function init() {
     if (e.target.matches('[data-close-modal]')) closeModal();
   });
   if (location.hash && $(`tab-${location.hash.slice(1)}`)) activateTab(location.hash.slice(1));
+  window.addEventListener('resize', () => { if (replayState && $('replay-candle-canvas')) drawReplayChart(replayState); }, { passive: true });
   refreshTimer = setInterval(() => refreshAll().catch((e) => console.error('ApexPrime refresh:', e)), 30000);
   signalRefreshTimer = setInterval(() => {
     if (document.visibilityState === 'visible') refreshSignalPanel().catch((e) => console.error('ApexPrime signal:', e));

@@ -124,8 +124,8 @@
       <section id="tab-history" class="tab-panel hidden">
         <div class="section-head"><div><div class="eyebrow">REGISTRO</div><h2>Histórico de operações</h2></div><span class="subtle">Últimas 100 operações</span></div>
         <div id="trade-history" class="stack-list"><div class="empty">Ainda não há operações encerradas.</div></div>
-        <div class="section-head"><div><div class="eyebrow">REPLAY</div><h2>Reprodução de eventos</h2></div></div>
-        <div id="replay-panel" class="card replay-panel"><div class="empty">Selecione “Replay” em uma operação do histórico.</div></div>
+        <div class="section-head"><div><div class="eyebrow">REPLAY DE MERCADO</div><h2>Movimento candle a candle</h2></div></div>
+        <div id="replay-panel" class="card replay-panel"><div class="empty">Selecione “Replay” em uma operação do histórico para reconstruir os candles de 1 minuto da entrada até a saída.</div></div>
         <div class="section-head"><div><div class="eyebrow">MOVIMENTAÇÕES</div><h2>Histórico de saldo virtual</h2></div></div>
         <div id="balance-ledger" class="table-wrap"><div class="empty">Nenhuma movimentação.</div></div>
       </section>
@@ -155,6 +155,7 @@
         <div class="section-head"><div><div class="eyebrow">PERSONALIZAÇÃO</div><h2>Configurações do robô</h2></div></div>
         <form id="settings-form" class="card form-card">
           <div class="form-grid">
+            <label>Tema do aplicativo<select id="setting-theme"><option value="system">Automático · seguir Android</option><option value="dark">Escuro · AMOLED</option><option value="light">Claro</option></select></label>
             <label>Modo de análise<select id="setting-analysis-mode"><option value="chart_img">Chart IMG (imagens)</option><option value="text">Gráfico em texto</option></select></label>
             <label>Par de mercado<input id="setting-symbol" maxlength="20" required></label>
             <label>Risco por operação (%)<input id="setting-risk" type="number" min="0.1" max="2" step="0.1" required></label>
@@ -182,6 +183,7 @@
           </div>
           <div class="toggle-grid">
             <label class="toggle"><input id="setting-ai-auto-analysis" type="checkbox"><span>Enviar oportunidades automaticamente para Gemini/OpenRouter (ON/OFF)</span></label>
+            <label class="toggle"><input id="setting-openrouter-fallback" type="checkbox"><span>Permitir fallback automático para OpenRouter quando Gemini falhar (OFF = até 15 tentativas Gemini, intervalo de 2 min)</span></label>
             <label class="toggle"><input id="setting-auto-trading" type="checkbox"><span>Permitir novas entradas automáticas (inclui análise forçada)</span></label>
             <label class="toggle"><input id="setting-weekends" type="checkbox"><span>Evitar trades nos finais de semana</span></label>
             <label class="toggle"><input id="setting-groq" type="checkbox"><span>Ativar verificação Groq</span></label>
@@ -216,7 +218,8 @@
         <div class="section-head"><div><div class="eyebrow">EXPORTAR DADOS</div><h2>Gráficos para análise externa</h2></div></div>
         <article class="card form-card">
           <label>Data/hora de referência (vazio = candles mais recentes)<input id="export-reference-at" type="datetime-local"></label>
-          <div class="form-row"><button id="download-text-chart" class="primary" type="button">Gerar e baixar gráfico em texto</button><button id="download-chart-images" class="ghost" type="button">Gerar imagens Chart IMG (800×600)</button></div>
+          <div class="form-row"><button id="download-text-chart" class="primary" type="button">Gerar e baixar gráfico em texto</button><button id="download-text-chart-extended" class="ghost" type="button">Baixar gráfico aprofundado</button><button id="download-chart-images" class="ghost" type="button">Gerar imagens Chart IMG (800×600)</button></div>
+          <p class="form-help">Aprofundado: 1D 1.000 · 4H 2.000 · 1H 5.000 · 15M 10.000 · 5M 20.000 candles. A coleta usa paginação da Binance e pode levar mais tempo.</p>
           <div id="export-status" class="form-message"></div>
           <div id="exports-list" class="stack-list"></div>
         </article>
